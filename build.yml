@@ -1,0 +1,529 @@
+name: Tao APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Tao ma nguon
+        run: |
+          mkdir -p app/src/main/java/vn/ghichu
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'vn.ghichu'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'vn.ghichu'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 6
+                  versionName '1.5'
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+              <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>
+              <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <uses-permission android:name="android.permission.VIBRATE"/>
+              <application android:label="Ghi chú việc" android:icon="@android:drawable/ic_lock_idle_alarm"
+                  android:theme="@android:style/Theme.DeviceDefault.Light">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <activity android:name=".AlarmActivity" android:exported="false"
+                      android:showWhenLocked="true" android:turnScreenOn="true"
+                      android:excludeFromRecents="true" android:taskAffinity=""/>
+                  <receiver android:name=".AlarmReceiver" android:exported="false"/>
+                  <receiver android:name=".TaskWidget" android:exported="false" android:label="Việc sắp tới">
+                      <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE"/></intent-filter>
+                      <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_info"/>
+                  </receiver>
+                  <receiver android:name=".BootReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/vn/ghichu/Store.java <<'EOF'
+          package vn.ghichu;
+
+          import android.app.*;
+          import android.content.*;
+          import android.media.*;
+          import org.json.*;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+
+          class Store {
+              static final int BOARD_ID = 1;
+
+              static JSONArray load(Context c) {
+                  try {
+                      return new JSONArray(c.getSharedPreferences("notes", 0).getString("list", "[]"));
+                  } catch (JSONException e) { return new JSONArray(); }
+              }
+
+              static void save(Context c, JSONArray a) {
+                  c.getSharedPreferences("notes", 0).edit().putString("list", a.toString()).apply();
+                  showBoard(c);
+              }
+
+              static String describe(JSONObject o) {
+                  String when = new SimpleDateFormat("HH:mm dd/MM", Locale.US).format(new Date(o.optLong("time")));
+                  int r = o.optInt("repeat");
+                  String extra = r == 1 ? " (hằng ngày)" : r == 7 ? " (hằng tuần)" : "";
+                  if (o.optLong("snooze") > System.currentTimeMillis())
+                      extra += " (báo lại " + new SimpleDateFormat("HH:mm", Locale.US).format(new Date(o.optLong("snooze"))) + ")";
+                  return (o.optBoolean("done") ? "✓ " : "⏰ ") + when + "  " + o.optString("text") + extra;
+              }
+
+              static void channels(Context c) {
+                  NotificationManager nm = c.getSystemService(NotificationManager.class);
+                  NotificationChannel alarm = new NotificationChannel("alarm", "Báo thức", NotificationManager.IMPORTANCE_HIGH);
+                  alarm.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
+                          new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build());
+                  alarm.enableVibration(true);
+                  alarm.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                  nm.createNotificationChannel(alarm);
+                  NotificationChannel board = new NotificationChannel("board", "Việc trên màn hình khóa", NotificationManager.IMPORTANCE_DEFAULT);
+                  board.setSound(null, null);
+                  board.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                  nm.createNotificationChannel(board);
+              }
+
+              static List<JSONObject> upcoming(Context c) {
+                  JSONArray a = load(c);
+                  List<JSONObject> out = new ArrayList<>();
+                  for (int i = 0; i < a.length(); i++) {
+                      JSONObject o = a.optJSONObject(i);
+                      if (!o.optBoolean("done") || o.optLong("snooze") > System.currentTimeMillis()) out.add(o);
+                  }
+                  Collections.sort(out, (x, y) -> Long.compare(due(x), due(y)));
+                  return out;
+              }
+
+              static long due(JSONObject o) {
+                  long snooze = o.optLong("snooze");
+                  return snooze > System.currentTimeMillis() ? snooze : o.optLong("time");
+              }
+
+              static String agenda(Context c) {
+                  SimpleDateFormat day = new SimpleDateFormat("yyyyMMdd", Locale.US);
+                  String now = day.format(new Date());
+                  StringBuilder today = new StringBuilder();
+                  StringBuilder later = new StringBuilder();
+                  for (JSONObject o : upcoming(c)) {
+                      Date d = new Date(due(o));
+                      boolean isToday = day.format(d).compareTo(now) <= 0;
+                      (isToday ? today : later).append('\n')
+                              .append(new SimpleDateFormat(isToday ? "HH:mm" : "dd/MM HH:mm", Locale.US).format(d))
+                              .append("  ").append(o.optString("text"));
+                  }
+                  String out = "HÔM NAY" + (today.length() == 0 ? "\nKhông có việc" : today.toString());
+                  if (later.length() > 0) out += "\nSẮP TỚI" + later;
+                  return out;
+              }
+
+              static void showBoard(Context c) {
+                  channels(c);
+                  NotificationManager nm = c.getSystemService(NotificationManager.class);
+                  TaskWidget.refresh(c);
+                  int count = upcoming(c).size();
+                  if (count == 0) { nm.cancel(BOARD_ID); return; }
+                  String s = agenda(c);
+                  PendingIntent open = PendingIntent.getActivity(c, 0, new Intent(c, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                  nm.notify(BOARD_ID, new Notification.Builder(c, "board")
+                          .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                          .setContentTitle("Việc cần làm: " + count)
+                          .setContentText(s.replace('\n', ' '))
+                          .setStyle(new Notification.BigTextStyle().bigText(s))
+                          .setVisibility(Notification.VISIBILITY_PUBLIC)
+                          .setContentIntent(open)
+                          .setOngoing(true)
+                          .setOnlyAlertOnce(true)
+                          .build());
+              }
+
+              static PendingIntent alarmIntent(Context c, int id) {
+                  return PendingIntent.getBroadcast(c, id, new Intent(c, AlarmReceiver.class).putExtra("id", id),
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+              }
+
+              static PendingIntent snoozeIntent(Context c, int id) {
+                  return PendingIntent.getBroadcast(c, id, new Intent(c, AlarmReceiver.class).setAction("snoozed").putExtra("id", id),
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+              }
+
+              static void cancel(Context c, int id) {
+                  AlarmManager am = c.getSystemService(AlarmManager.class);
+                  am.cancel(alarmIntent(c, id));
+                  am.cancel(snoozeIntent(c, id));
+                  c.getSystemService(NotificationManager.class).cancel(id);
+              }
+
+              static void snooze(Context c, int id) {
+                  c.getSystemService(NotificationManager.class).cancel(id);
+                  JSONArray a = load(c);
+                  for (int i = 0; i < a.length(); i++) {
+                      JSONObject o = a.optJSONObject(i);
+                      if (o.optInt("id") != id) continue;
+                      long t = System.currentTimeMillis() + 5 * 60 * 1000;
+                      try { o.put("snooze", t); } catch (JSONException e) { }
+                      save(c, a);
+                      set(c, snoozeIntent(c, id), t);
+                  }
+              }
+
+              static void schedule(Context c, int id, long time) {
+                  set(c, alarmIntent(c, id), time);
+              }
+
+              static void set(Context c, PendingIntent pi, long time) {
+                  AlarmManager am = c.getSystemService(AlarmManager.class);
+                  if (android.os.Build.VERSION.SDK_INT >= 31 && !am.canScheduleExactAlarms()) return;
+                  PendingIntent show = PendingIntent.getActivity(c, 0, new Intent(c, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                  am.setAlarmClock(new AlarmManager.AlarmClockInfo(time, show), pi);
+              }
+
+              static void scheduleAll(Context c) {
+                  JSONArray a = load(c);
+                  for (int i = 0; i < a.length(); i++) {
+                      JSONObject o = a.optJSONObject(i);
+                      if (!o.optBoolean("done")) schedule(c, o.optInt("id"), o.optLong("time"));
+                      if (o.optLong("snooze") > System.currentTimeMillis()) set(c, snoozeIntent(c, o.optInt("id")), o.optLong("snooze"));
+                  }
+              }
+          }
+          EOF
+          cat > app/src/main/java/vn/ghichu/MainActivity.java <<'EOF'
+          package vn.ghichu;
+
+          import android.app.*;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.widget.*;
+          import org.json.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+              private ArrayAdapter<String> adapter;
+              private int editing = 0;
+              private Button add;
+              private Spinner repeat;
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setFitsSystemWindows(true);
+                  root.setPadding(32, 32, 32, 32);
+                  EditText input = new EditText(this);
+                  input.setHint("Việc cần làm...");
+                  add = new Button(this);
+                  repeat = new Spinner(this);
+                  repeat.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
+                          new String[]{"Không lặp", "Hằng ngày", "Hằng tuần"}));
+                  add.setText("Chọn giờ báo thức và lưu");
+                  TextView help = new TextView(this);
+                  help.setText("Chạm để sửa, giữ lâu để xóa");
+                  ListView list = new ListView(this);
+                  adapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1);
+                  list.setAdapter(adapter);
+                  root.addView(input);
+                  root.addView(repeat);
+                  root.addView(add);
+                  root.addView(help);
+                  root.addView(list);
+                  setContentView(root);
+
+                  add.setOnClickListener(v -> {
+                      String text = input.getText().toString().trim();
+                      if (text.isEmpty()) { toast("Nhập nội dung trước"); return; }
+                      pickTime(text, input);
+                  });
+                  list.setOnItemClickListener((p, v, pos, id) -> {
+                      JSONObject o = Store.load(this).optJSONObject(pos);
+                      editing = o.optInt("id");
+                      input.setText(o.optString("text"));
+                      repeat.setSelection(o.optInt("repeat") == 1 ? 1 : o.optInt("repeat") == 7 ? 2 : 0);
+                      add.setText("Chọn giờ và lưu thay đổi");
+                  });
+                  list.setOnItemLongClickListener((p, v, pos, id) -> {
+                      new AlertDialog.Builder(this).setMessage("Xóa việc này?")
+                              .setPositiveButton("Xóa", (d, w) -> delete(pos))
+                              .setNegativeButton("Không", null).show();
+                      return true;
+                  });
+                  askPermissions();
+              }
+
+              @Override protected void onResume() {
+                  super.onResume();
+                  Store.scheduleAll(this);
+                  Store.showBoard(this);
+                  refresh();
+              }
+
+              @Override public void onRequestPermissionsResult(int code, String[] p, int[] r) {
+                  Store.showBoard(this);
+              }
+
+              private void askPermissions() {
+                  if (Build.VERSION.SDK_INT >= 33)
+                      requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+                  if (Build.VERSION.SDK_INT >= 31 && !getSystemService(AlarmManager.class).canScheduleExactAlarms())
+                      openSetting(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM);
+                  if (Build.VERSION.SDK_INT >= 34 && !getSystemService(NotificationManager.class).canUseFullScreenIntent()) {
+                      new AlertDialog.Builder(this)
+                              .setMessage("Cho phép thông báo toàn màn hình để báo thức hiện khi khóa máy.")
+                              .setPositiveButton("Mở cài đặt", (d, w) -> openSetting(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT))
+                              .show();
+                  }
+              }
+
+              private void openSetting(String action) {
+                  startActivity(new Intent(action, Uri.parse("package:" + getPackageName())));
+              }
+
+              private void pickTime(String text, EditText input) {
+                  Calendar c = Calendar.getInstance();
+                  JSONArray now = Store.load(this);
+                  for (int i = 0; i < now.length(); i++) {
+                      JSONObject o = now.optJSONObject(i);
+                      if (o.optInt("id") == editing && o.optLong("time") > System.currentTimeMillis())
+                          c.setTimeInMillis(o.optLong("time"));
+                  }
+                  new DatePickerDialog(this, (dp, y, m, d) ->
+                      new TimePickerDialog(this, (tp, h, min) -> {
+                          c.set(y, m, d, h, min, 0);
+                          c.set(Calendar.MILLISECOND, 0);
+                          if (c.getTimeInMillis() <= System.currentTimeMillis()) { toast("Giờ này đã qua"); return; }
+                          try {
+                              int id = editing != 0 ? editing : (int) (System.currentTimeMillis() / 1000);
+                              JSONArray a = Store.load(this);
+                              JSONObject item = new JSONObject().put("id", id).put("text", text).put("time", c.getTimeInMillis())
+                                      .put("repeat", new int[]{0, 1, 7}[repeat.getSelectedItemPosition()]);
+                              int at = a.length();
+                              for (int i = 0; i < a.length(); i++)
+                                  if (a.optJSONObject(i).optInt("id") == id) at = i;
+                              a.put(at, item);
+                              Store.cancel(this, id);
+                              Store.save(this, a);
+                              Store.schedule(this, id, c.getTimeInMillis());
+                              resetForm();
+                              input.setText("");
+                              refresh();
+                          } catch (JSONException e) { toast("Không lưu được"); }
+                      }, c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE), true).show(),
+                      c.get(Calendar.YEAR), c.get(Calendar.MONTH), c.get(Calendar.DAY_OF_MONTH)).show();
+              }
+
+              private void delete(int pos) {
+                  JSONArray a = Store.load(this);
+                  int id = a.optJSONObject(pos).optInt("id");
+                  Store.cancel(this, id);
+                  if (id == editing) resetForm();
+                  a.remove(pos);
+                  Store.save(this, a);
+                  refresh();
+              }
+
+              private void resetForm() {
+                  editing = 0;
+                  repeat.setSelection(0);
+                  add.setText("Chọn giờ báo thức và lưu");
+              }
+
+              private void refresh() {
+                  adapter.clear();
+                  JSONArray a = Store.load(this);
+                  for (int i = 0; i < a.length(); i++) adapter.add(Store.describe(a.optJSONObject(i)));
+              }
+
+              private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
+          }
+          EOF
+          cat > app/src/main/java/vn/ghichu/AlarmReceiver.java <<'EOF'
+          package vn.ghichu;
+
+          import android.app.*;
+          import android.content.*;
+          import org.json.*;
+
+          public class AlarmReceiver extends BroadcastReceiver {
+              @Override public void onReceive(Context c, Intent i) {
+                  int id = i.getIntExtra("id", 0);
+                  String action = i.getAction();
+                  if ("press_snooze".equals(action)) { Store.snooze(c, id); return; }
+                  if ("press_stop".equals(action)) { c.getSystemService(NotificationManager.class).cancel(id); return; }
+                  JSONArray a = Store.load(c);
+                  for (int k = 0; k < a.length(); k++) {
+                      JSONObject o = a.optJSONObject(k);
+                      if (o.optInt("id") != id) continue;
+                      String text = o.optString("text");
+                      try {
+                          if ("snoozed".equals(action)) o.remove("snooze");
+                          else if (o.optInt("repeat") > 0) {
+                              java.util.Calendar next = java.util.Calendar.getInstance();
+                              next.setTimeInMillis(o.optLong("time"));
+                              while (next.getTimeInMillis() <= System.currentTimeMillis())
+                                  next.add(java.util.Calendar.DAY_OF_MONTH, o.optInt("repeat"));
+                              o.put("time", next.getTimeInMillis());
+                              Store.schedule(c, id, next.getTimeInMillis());
+                          } else o.put("done", true);
+                      } catch (JSONException e) { }
+                      Store.save(c, a);
+                      Intent full = new Intent(c, AlarmActivity.class).putExtra("id", id).putExtra("text", text)
+                              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                      PendingIntent pi = PendingIntent.getActivity(c, id, full,
+                              PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                      Notification n = new Notification.Builder(c, "alarm")
+                              .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                              .setContentTitle("Đến giờ!")
+                              .setContentText(text)
+                              .setCategory(Notification.CATEGORY_ALARM)
+                              .setVisibility(Notification.VISIBILITY_PUBLIC)
+                              .setContentIntent(pi)
+                              .setFullScreenIntent(pi, true)
+                              .setAutoCancel(true)
+                              .addAction(new Notification.Action.Builder(null, "Báo lại 5 phút", press(c, id, "press_snooze")).build())
+                              .addAction(new Notification.Action.Builder(null, "Tắt", press(c, id, "press_stop")).build())
+                              .build();
+                      n.flags |= Notification.FLAG_INSISTENT;
+                      c.getSystemService(NotificationManager.class).notify(id, n);
+                  }
+              }
+
+              private PendingIntent press(Context c, int id, String action) {
+                  return PendingIntent.getBroadcast(c, id, new Intent(c, AlarmReceiver.class).setAction(action).putExtra("id", id),
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+              }
+          }
+          EOF
+          cat > app/src/main/java/vn/ghichu/AlarmActivity.java <<'EOF'
+          package vn.ghichu;
+
+          import android.app.*;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.widget.*;
+
+          public class AlarmActivity extends Activity {
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setGravity(Gravity.CENTER);
+                  root.setPadding(48, 48, 48, 48);
+                  TextView t = new TextView(this);
+                  t.setText(getIntent().getStringExtra("text"));
+                  t.setTextSize(30);
+                  t.setGravity(Gravity.CENTER);
+                  Button stop = new Button(this);
+                  stop.setText("TẮT BÁO THỨC");
+                  stop.setOnClickListener(v -> {
+                      getSystemService(NotificationManager.class).cancel(getIntent().getIntExtra("id", 0));
+                      finish();
+                  });
+                  root.addView(t);
+                  Button later = new Button(this);
+                  later.setText("BÁO LẠI SAU 5 PHÚT");
+                  later.setOnClickListener(v -> {
+                      Store.snooze(this, getIntent().getIntExtra("id", 0));
+                      finish();
+                  });
+                  root.addView(stop);
+                  root.addView(later);
+                  setContentView(root);
+              }
+          }
+          EOF
+          cat > app/src/main/java/vn/ghichu/BootReceiver.java <<'EOF'
+          package vn.ghichu;
+
+          import android.content.*;
+
+          public class BootReceiver extends BroadcastReceiver {
+              @Override public void onReceive(Context c, Intent i) {
+                  Store.channels(c);
+                  Store.scheduleAll(c);
+                  Store.showBoard(c);
+              }
+          }
+          EOF
+          cat > app/src/main/java/vn/ghichu/TaskWidget.java <<'EOF'
+          package vn.ghichu;
+
+          import android.app.PendingIntent;
+          import android.appwidget.*;
+          import android.content.*;
+          import android.widget.RemoteViews;
+
+          public class TaskWidget extends AppWidgetProvider {
+              @Override public void onUpdate(Context c, AppWidgetManager m, int[] ids) {
+                  Store.showBoard(c);
+              }
+
+              static void refresh(Context c) {
+                  AppWidgetManager m = AppWidgetManager.getInstance(c);
+                  int[] ids = m.getAppWidgetIds(new ComponentName(c, TaskWidget.class));
+                  if (ids.length == 0) return;
+                  RemoteViews v = new RemoteViews(c.getPackageName(), R.layout.widget);
+                  v.setTextViewText(R.id.agenda, Store.agenda(c));
+                  v.setOnClickPendingIntent(R.id.agenda, PendingIntent.getActivity(c, 0,
+                          new Intent(c, MainActivity.class), PendingIntent.FLAG_IMMUTABLE));
+                  m.updateAppWidget(ids, v);
+              }
+          }
+          EOF
+          mkdir -p app/src/main/res/layout app/src/main/res/xml
+          cat > app/src/main/res/layout/widget.xml <<'EOF'
+          <TextView xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/agenda"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#E6102235"
+              android:padding="14dp"
+              android:textColor="#FFFFFF"
+              android:textSize="15sp"
+              android:text="Mở app để xem việc"/>
+          EOF
+          cat > app/src/main/res/xml/widget_info.xml <<'EOF'
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="250dp"
+              android:minHeight="110dp"
+              android:resizeMode="horizontal|vertical"
+              android:updatePeriodMillis="1800000"
+              android:initialLayout="@layout/widget"
+              android:widgetCategory="home_screen"/>
+          EOF
+      - name: Build
+        run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ghichu-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
